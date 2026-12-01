@@ -1,0 +1,12 @@
+[Unit]
+Description=W1 WiFi bring-up (32k clock, SDIO rebind, driver stack; patient, settle-aware)
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/w1-bringup.sh
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

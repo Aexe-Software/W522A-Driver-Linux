@@ -1,0 +1,12 @@
+[Unit]
+Description=W522A wifi chip-wedge watchdog (probe + interface bounce self-heal)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/w5watch.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
