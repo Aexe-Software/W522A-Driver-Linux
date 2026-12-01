@@ -1,0 +1,15 @@
+# Inert fallback profile for the W522A STA leg.
+# DHCP only (no static Address!) + RouteMetric=600 so eth0 (metric 100) stays primary.
+# A static Address here once created an on-link 192.168.0.0/24 route with metric 0
+# that hijacked ALL LAN replies into an unassociated wifi -> "network death".
+[Match]
+Name=w522a
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+RouteMetric=600
+
+[IPv6AcceptRA]
+RouteMetric=600
