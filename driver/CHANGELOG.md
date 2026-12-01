@@ -1,5 +1,118 @@
 # W522A / W155S1 Driver — Changelog
 
+## 2026-11-30 (вечер) — RUN #6-подготовка: WIFI TCP/UDP ПОЧИНЕН. Корень = мёртвая очередь AC_BE в прошивке.
+
+### Загадка «ICMP работает, TCP/UDP мёртв» — разгадка (DSCP/WMM-дискриминация)
+Драйвер (`wifi_mac_classify`, wifi_mac_xmit.c) раскладывает egress по WMM-очередям хвостовым
+DSCP из IP-заголовка (`tos>>5` = TID): DSCP0 → TID0 → **AC_BE**, а `latency_classify=1`
+(дефолт) перебрасывает ICMP/ARP/DHCP/EAPOL/pure-ACK в **AC_VO**. Очередь AC_BE в прошивке
+чипа W155S1 **не передаёт ни одного кадра** (SYN уходит из ядра — tcpdump-тап видит — но не
+в эфир; счётчики TX растут; dmesg чист). Поэтому ассоциация/пинги/ARP жили, а весь TCP/UDP
+умирал. Прошлые тесты «SO_PRIORITY 6 / TOS 0x10» не попадали в AC_VO: 0x10>>5=0 = та же
+AC_BE; skb->priority классификатор вообще не читает.
+
+Матрица (w5t5.py, TCP через w522a к .1:80): tos 0x00 (TID0/BE) FAIL; 0x80 (TID4/VI) OK;
+0xC0 (TID6/VO) OK; 0xE0 (TID7/VO) OK. При latency_classify=0 ICMP тоже умирал (0/3) —
+двойное подтверждение. Subagent-аудит исходников: в TX-пути нет L4-условной логики; >16-гейт
+`hal_txframe_pre` + txlist_backup делают клин перманентным, watchdog драйвера глобальный и
+очередевой клин не видит.
+
+### Workaround: mangle CS6 (без патча драйвера)
+`iptables -t mangle -A POSTROUTING -o w522a -j DSCP --set-dscp-class CS6` — весь wifi-egress
+в живую AC_VO. Работает: DNS (UDP .1:53), HTTP (example.com 200/66ms), TCP к .127/.1/8.8.8.8,
+40МБ с ru.archive.ubuntu.com на ~11 Мбит/с. (archive.ubuntu.com недостижим с этого ISP
+и через eth0 тоже — транзит, не wifi.) Персистентно в **w1-bringup v6** (инертно, идемпотентно,
+можно до появления интерфейса; v5-бэкап: /root/w1-bringup.sh.v5.bak).
+
+### Второй феномен: полный клин чипа под sustained bulk
+После ~76МБ непрерывного bulk (2 x ls-lR.gz + upload в sink) чип умирает ЦЕЛИКОМ: TX+RX
+(6-сек тап — ни одного кадра, даже маячков; ARP FAILED; wpa_state=COMPLETED, сигнал −31dBm —
+формально всё «хорошо»). cfg(sta): **txaggr_sta=1** (конфиг-файла в /lib/firmware/aml/ нет —
+дефолты зашиты), ADDBA согласован для tid 0/4/5/6/7 → похоже на переполнение BA/очереди FW
+(A-MPDU). **Лечение: `ip link set w522a down; sleep 3; up` — полное восстановление за ~5с**
+(без rmmod!), далее re-auth ~10с и переходное окно ~1-2.5 мин (см. run #4/#5). rmmod по-прежнему
+запрещён; клин драйверными средствами не чистится (счётчики HiStatus не сбрасываются).
+
+### w5watch.service — самоисцеление (задеплоен, active+enabled)
+/usr/local/sbin/w5watch.sh: ping -I w522a к .1 каждые 10с; 3 подряд FAIL (~40с) → идентифицирован
+клин → bounce интерфейса → settle 90с (переходное окно после re-assoc). Лог: /root/w5watch.log,
+маркеры w5w → /dev/kmsg. Idle-CPU ~0. Держит wifi-ногу тёплой даже при живом eth0.
+**Закрытый цикл проверен (t10, 14:15-14:23):** 120МБ download без клина → upload 16МБ → клин
+(ICMP 0/3, upload TimeoutError) → детект 40с → bounce #1 (14:17:45) → переходное окно пережило
+settle → bounce #2 (14:19:58) → стабильно OK с 14:20:09 (5+ мин), все пробы зелёные.
+Полный цикл клин→здоровье ≈ 3 мин автономно. Клин коррелирует с TX-heavy bulk: 120МБ RX
+терпит, TX-upload ~16МБ уже клинит.
+
+### Failover-валидация (flip-тест + покер, post-mangle)
+eth0 down на ~2 мин (сам-по-расписанию): конвергенция ~30-40с, далее **24 раунда подряд
+icmp+tcp22=True от Windows к .102** (до mangle — весь wifi-only-window был мёртв).
+Фазовые пробы бокса в wifi-only: TCP .127:9100 OK / .1:80 OK / 8.8.8.8:53 OK, ICMP WAN OK,
+маршруты уезжают корректно. UDP-оракул Windows: дэтаграмма от .102 доставлена. В dual-homed
+«icmp=True/tcp=True» от Windows не доказательны (ARP-flux: arp_ignore=0 отвечает за .102 с
+eth0-MAC) — только wifi-only-фаза валидна.
+
+### Приёмочный тест (реальный cable-pull + boot #6)
+**Boot #6 (тёплый reboot по SSH):** bringup v6 SUCCESS за ~2.5 мин (try2: rebind+settle
+для «грязного» чипа), mangle CS6 применён при загрузке, w5watch автостарт, ассоциация+ADDBA
+tid0/6, все пробы OK сразу. Переходное окно: единичный probe fail #1 (14:36:35) — без bounce.
+**Cable-pull (физический, ~17 мин):** 12/12 раундов ICMP+TCP:22 True/True через чистый wifi —
+НОЛЬ потерь и нулевой провал конвергенции; SSH-сессия шла по wifi (.102); HTTP 200/DNS/роутер
+работали; watchdog молчал всё окно. **Plug-back:** eth0 DHCP+маршруты вернулись сами (100
+primary / 600 standby), dual-homed восстановлен, все пробы зелёные (финальная матрица).
+
+### Известные ограничения
+- TX-heavy bulk через wifi (upload ~16МБ+) клинит чип → самолечение ~3 мин (детект 40с → bounce
+  → возможен 2-й bounce на переходном окне → стабильно). RX-heavy (download) — 120МБ+ без клина.
+  Для ассистента (download: API/TTS) риск низкий; uploads (стриминг наружу) — периодические
+  3-минутные провалы. Причина — FW (A-MPDU/BA), лечится только фиксом прошивки.
+- IPv6: только link-local; mangle v4; ip6-правило добавлено впрок (нет глобального v6 — не проверено).
+- Windows firewall: временные правила w5test-tcp (9100), w5test-tcp2 (9102), w5test-udp (9101).
+
+## 2026-11-30 — RUN #4/#5: КОРЕНЬ «СМЕРТИ СЕТИ» НАЙДЕН И ИСПРАВЛЕН. Полный цикл восстановлен.
+
+### «Смерть сети при живом ядре» — разгадка
+Бокс НИКОГДА не умирал. Умирал путь Windows→бокс (юникаст): systemd-networkd профиль
+`/etc/systemd/network/20-w522a.network` (создан 27.11 при подготовке wifi) давал w522a
+статический `192.168.0.200/24` → ядро создавало on-link маршрут `192.168.0.0/24 dev w522a`
+с metric 0 → перекрывал eth0 (metric 100) → ВСЕ ответы бокса LAN-клиентам уходили в
+несвязанный wifi. Роутер .1 спасал отдельный /32 DHCP-маршрут → self-ping жив, бокс «жив».
+A/B-тест подтверждён: w522a down → RECOVERED; up → DEAD-AGAIN; down → recovered (w5nc-run3.log).
+Драйвер/IRQ/поллер были НЕВИНОВНЫ всё это время.
+
+### Фикс (w5fix.sh, 30.11)
+`20-w522a.network` → инертный DHCP-профиль (DHCP=yes, RouteMetric=600). Бэкап: /root/20-w522a.network.bak.
+Проверено live: w522a UP с carrier — LAN жива.
+
+### Автозагрузка (w1-bringup v5, эволюция v1→v5)
+- v1 (быстрый): на тёплом ребуте чип не готов за 20с → тихий провал
+- v2: блокирующий `systemctl start wpa` изнутри сервиса → logind-стеклодед → sshd без баннера ~11 мин
+- v3: `--no-block` + backoff, но insmod через ~13с после энумерации → probe драйвера уходит
+  в `mmc_hw_reset` (тёплый чип «грязный») → карта слетает → insmod fail
+- v4: settle 30с + ретраи — всё ещё рано (нужно 60-100с)
+- **v5 (финал)**: цикл «rebind → settle 60с → insmod» до 12 мин, kmsg-маркеры, `--no-block` wpa.
+  Boot #5: SUCCESS автономно за 84с. SSH с загрузки ~60-105с (ничего не блокирует).
+
+### Юниты
+- w1-bringup.service: TimeoutStartSec=900, enabled
+- wpa_supplicant@w522a.service: enabled (BindsTo w522a.device; стартует bringup'ом через --no-block)
+- w1-netconsole.service: enabled (w5nc.sh +x; UDP kmsg→.127:6666)
+- 20-w522a.network: инертный DHCP, metric 600
+
+### Ассоциация (30.11, роутер включён)
+wpa: CONNECTED к [REDACTED] ([REDACTED], 2.4ГГц ch2, WPA2-PSK/CCMP),
+сигнал -34dBm/q70. DHCP: 192.168.0.102/24. Маршруты: eth0=100 primary, w522a=600 fallback.
+Data path: 30/30 к роутеру (0%, ~6мс), 10/10 интернет (0%, ~36мс). Первые ~минуты после
+ассоциации — переходные потери (sta_aggr_settle_ms=8000), самолечится.
+
+### Стабильность
+5 перезагрузок, загрузки модулей, драйверные резеты — 0 устойчивых обрывов LAN с момента фикса
+(пинг-логгер 12754 сэмплов; длинные окна = только ребуты/эксперименты; 8 одиночных блипов 1с
+= ICMP-латентность под нагрузкой). Docker-стек жив. Параметры: poll_interval_us=10000 adaptive_poll=0.
+
+### Артефакты
+- w5winping-final.log, w5nc-run3.log / w5nc-run5-final.log — полная история
+- Бэкапы на боксе: /root/20-w522a.network.bak, /root/w1-bringup.sh.v1.bak, /root/w1-bringup.service.v1.bak
+
 ## v2.4 (2026-06-24) — IRQ-storm fix in the driver default
 
 - **`keep_card_irq_masked` default flipped `0` → `1`** in `vmac/wifi_sdio.c`. The
